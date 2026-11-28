@@ -6,7 +6,26 @@ import { DecisionOutcome } from '../types/game';
 export const STORAGE_KEYS = {
   GUEST_ID: '@jalrakshak_guest_id',
   GUEST_PROGRESS: '@jalrakshak_guest_progress',
+  USER_PROGRESS_PREFIX: '@jalrakshak_user_progress_',
 } as const;
+
+/**
+ * Derives the isolated storage key for an authenticated user.
+ */
+export function getUserProgressKey(userId: string): string {
+  return `${STORAGE_KEYS.USER_PROGRESS_PREFIX}${userId}`;
+}
+
+/**
+ * Derives the appropriate storage key based on active session identity.
+ */
+export function getSessionStorageKey(sessionKey: string): string {
+  if (sessionKey.startsWith('auth:')) {
+    const userId = sessionKey.slice(5);
+    return getUserProgressKey(userId);
+  }
+  return STORAGE_KEYS.GUEST_PROGRESS;
+}
 
 /**
  * Generate a cryptographically distinct, persistent guest ID.
@@ -16,6 +35,26 @@ export function generateGuestId(): string {
   const timestamp = Date.now().toString(36);
   const randomPart = Math.random().toString(36).substring(2, 10);
   return `guest_${timestamp}_${randomPart}`;
+}
+
+/**
+ * Validates whether a progress object genuinely originated from an unauthenticated guest session.
+ * Progress belonging to an authenticated account (e.g. guestId starting with 'cloud_')
+ * or associated with another user is NOT genuine guest progress.
+ */
+export function isGenuineGuestProgress(progress?: GuestProgress | null): boolean {
+  if (!progress || typeof progress !== 'object') {
+    return false;
+  }
+  if (typeof progress.guestId !== 'string') {
+    return false;
+  }
+  // Progress tagged with cloud_ prefix belongs to an authenticated cloud account
+  if (progress.guestId.startsWith('cloud_')) {
+    return false;
+  }
+  // Legitimate guest progress has a guest_ prefix
+  return progress.guestId.startsWith('guest_');
 }
 
 /**
@@ -103,12 +142,12 @@ export function sanitizeProgress(raw: unknown, expectedGuestId: string): GuestPr
 export const progressStorageService = {
   /**
    * Retrieves or creates a persistent unique guest ID.
-   * Never overwrites an existing guest ID.
+   * Ensures the guest ID always has a valid guest_ prefix.
    */
   async getOrCreateGuestId(): Promise<string> {
     try {
       const existingId = await AsyncStorage.getItem(STORAGE_KEYS.GUEST_ID);
-      if (existingId && existingId.trim().length > 0) {
+      if (existingId && existingId.trim().length > 0 && existingId.trim().startsWith('guest_')) {
         return existingId.trim();
       }
 
@@ -173,17 +212,23 @@ export const progressStorageService = {
 
   /**
    * Resets gameplay progress (XP, coins, scenarios, modules, achievements) to zero,
-   * while strictly preserving the persistent guest ID and creation metadata.
+   * while strictly preserving a valid guest ID and creation metadata if genuine.
    */
   async resetGuestProgress(): Promise<GuestProgress> {
     const guestId = await this.getOrCreateGuestId();
+    const now = new Date().toISOString();
 
-    let existingCreatedAt = new Date().toISOString();
+    let existingCreatedAt = now;
     try {
       const rawJson = await AsyncStorage.getItem(STORAGE_KEYS.GUEST_PROGRESS);
       if (rawJson) {
         const parsed = JSON.parse(rawJson);
-        if (typeof parsed?.createdAt === 'string') {
+        // Only preserve creation date if it was genuinely from an unauthenticated guest session
+        if (
+          typeof parsed?.createdAt === 'string' &&
+          typeof parsed?.guestId === 'string' &&
+          parsed.guestId.startsWith('guest_')
+        ) {
           existingCreatedAt = parsed.createdAt;
         }
       }
@@ -200,7 +245,7 @@ export const progressStorageService = {
       scenarioRecords: {},
       achievements: [],
       createdAt: existingCreatedAt,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     };
 
     try {
@@ -210,6 +255,85 @@ export const progressStorageService = {
       console.error('[ProgressStorage] Failed to write reset progress state:', error);
       throw error;
     }
+  },
+
+  /**
+   * Loads saved progress for an authenticated user from their isolated local key.
+   */
+  async getUserProgress(userId: string): Promise<GuestProgress | null> {
+    try {
+      const raw = await AsyncStorage.getItem(getUserProgressKey(userId));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return sanitizeProgress(parsed, `cloud_${userId.slice(0, 8)}`);
+    } catch (err) {
+      console.warn('[ProgressStorage] Error reading user progress:', err);
+      return null;
+    }
+  },
+
+  /**
+   * Persists progress for an authenticated user to their isolated local key.
+   */
+  async saveUserProgress(userId: string, progress: GuestProgress): Promise<void> {
+    try {
+      const sanitized = sanitizeProgress(
+        { ...progress, updatedAt: new Date().toISOString() },
+        `cloud_${userId.slice(0, 8)}`
+      );
+      await AsyncStorage.setItem(getUserProgressKey(userId), JSON.stringify(sanitized));
+    } catch (err) {
+      console.error('[ProgressStorage] Failed to save user progress:', err);
+      throw err;
+    }
+  },
+
+  /**
+   * Loads progress strictly scoped to the active session (guest or authenticated).
+   */
+  async loadProgressForSession(sessionKey: string): Promise<GuestProgress> {
+    if (sessionKey.startsWith('auth:')) {
+      const userId = sessionKey.slice(5);
+      const userCache = await this.getUserProgress(userId);
+      if (userCache) {
+        return userCache;
+      }
+      return INITIAL_GUEST_PROGRESS(`cloud_${userId.slice(0, 8)}`);
+    }
+    return this.getGuestProgress();
+  },
+
+  /**
+   * Persists progress strictly scoped to the active session key.
+   */
+  async saveProgressForSession(sessionKey: string, progress: GuestProgress): Promise<void> {
+    if (sessionKey.startsWith('auth:')) {
+      const userId = sessionKey.slice(5);
+      await this.saveUserProgress(userId, progress);
+    } else {
+      await this.saveGuestProgress(progress);
+    }
+  },
+
+  /**
+   * Completely clears and isolates local progress for a fresh guest session,
+   * generating a brand new guest ID and resetting all gameplay statistics.
+   * Invoked upon authenticated user sign-out or account switching.
+   */
+  async clearAuthenticatedLocalProgress(): Promise<GuestProgress> {
+    const newGuestId = generateGuestId();
+    try {
+      await AsyncStorage.setItem(STORAGE_KEYS.GUEST_ID, newGuestId);
+    } catch (err) {
+      console.warn('[ProgressStorage] Failed to store new guest ID:', err);
+    }
+    const cleanState = INITIAL_GUEST_PROGRESS(newGuestId);
+    try {
+      await AsyncStorage.setItem(STORAGE_KEYS.GUEST_PROGRESS, JSON.stringify(cleanState));
+    } catch (err) {
+      console.warn('[ProgressStorage] Failed to store clean guest progress:', err);
+    }
+    return cleanState;
   },
 };
 

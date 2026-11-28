@@ -1,6 +1,7 @@
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
-import { GuestProgress, ScenarioRecord } from '../types/progress';
+import { GuestProgress, INITIAL_GUEST_PROGRESS, ScenarioRecord } from '../types/progress';
 import { DatabaseGameProgress } from '../types/database';
+import { isGenuineGuestProgress } from './progressStorage';
 
 export interface CloudSyncResult {
   success: boolean;
@@ -37,11 +38,16 @@ export function mapDatabaseToGuestProgress(
 /**
  * Merges local guest progress with existing cloud progress safely and idempotently.
  * Prevents loss of progress and prevents duplicate XP inflation.
+ * Defense-in-depth: Rejects local candidates that belong to another authenticated user.
  */
 export function mergeProgressStates(
   local: GuestProgress,
   cloud: GuestProgress
 ): GuestProgress {
+  if (!isGenuineGuestProgress(local)) {
+    return cloud;
+  }
+
   const mergedCompletedScenarios = Array.from(
     new Set([...local.completedScenarios, ...cloud.completedScenarios])
   );
@@ -164,8 +170,67 @@ export const cloudProgressService = {
   },
 
   /**
-   * Safely migrates local guest progress to a user account upon registration or sign-in.
+   * Loads or synchronizes cloud progress for an authenticated user.
+   * Completely isolated: never ingests, merges, or touches guest progress.
+   */
+  async loadOrSyncCloudProgress(
+    userId: string,
+    localCache?: GuestProgress | null
+  ): Promise<CloudSyncResult> {
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        success: false,
+        progress: localCache || INITIAL_GUEST_PROGRESS(`cloud_${userId.slice(0, 8)}`),
+        error: 'Supabase client is not configured',
+      };
+    }
+
+    try {
+      const existingCloud = await this.fetchCloudProgress(userId);
+
+      let finalProgress: GuestProgress;
+
+      if (existingCloud) {
+        // Authoritative cloud progress exists
+        finalProgress = existingCloud;
+      } else if (localCache && localCache.guestId === `cloud_${userId.slice(0, 8)}`) {
+        // User has local cache belonging strictly to this user
+        finalProgress = localCache;
+        await this.saveCloudProgress(userId, finalProgress);
+      } else {
+        // Brand new user: initialize clean authenticated baseline
+        const now = new Date().toISOString();
+        finalProgress = {
+          ...INITIAL_GUEST_PROGRESS(`cloud_${userId.slice(0, 8)}`),
+          createdAt: now,
+          updatedAt: now,
+        };
+        await this.saveCloudProgress(userId, finalProgress);
+      }
+
+      return {
+        success: true,
+        progress: finalProgress,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unknown sync error';
+      console.warn('[CloudProgressService] Error in loadOrSyncCloudProgress:', message);
+      return {
+        success: false,
+        progress: localCache || undefined,
+        error: message,
+      };
+    }
+  },
+
+  /**
+   * Safely migrates genuine local guest progress to a user account upon registration or sign-in.
    * If the user already had cloud data, merges without losing completed items.
+   *
+   * SECURITY GUARANTEE:
+   * Rejects candidate progress that belongs to another authenticated account (e.g. cloud_...).
+   * If a non-genuine candidate is provided, loads the user's authentic cloud progress or creates
+   * a clean baseline, completely preventing cross-account pollution.
    */
   async migrateGuestToCloud(
     userId: string,
@@ -179,17 +244,36 @@ export const cloudProgressService = {
       // 1. Check existing cloud progress
       const existingCloud = await this.fetchCloudProgress(userId);
 
+      // SECURITY GUARD:
+      // Verify that candidate progress genuinely originated from an unauthenticated guest session.
+      // Progress belonging to another authenticated account (cloud_...) must NEVER be migrated.
+      const isGenuine = isGenuineGuestProgress(guestProgress);
+
       let finalProgress: GuestProgress;
 
-      if (!existingCloud) {
-        // No prior cloud progress: upload guest progress directly
+      if (!isGenuine) {
+        // Not genuine guest progress (e.g. account switch or stale authenticated cache):
+        // Never import foreign progress.
+        if (existingCloud) {
+          finalProgress = existingCloud;
+        } else {
+          // Brand new user with no prior cloud progress: start with a clean authenticated slate
+          const now = new Date().toISOString();
+          finalProgress = {
+            ...INITIAL_GUEST_PROGRESS(`cloud_${userId.slice(0, 8)}`),
+            createdAt: now,
+            updatedAt: now,
+          };
+        }
+      } else if (!existingCloud) {
+        // Genuine guest with no prior cloud progress: upload guest progress directly
         finalProgress = {
           ...guestProgress,
           guestId: `cloud_${userId.slice(0, 8)}`,
           updatedAt: new Date().toISOString(),
         };
       } else {
-        // Prior cloud progress exists: merge cleanly
+        // Genuine guest and prior cloud progress exists: merge cleanly
         finalProgress = mergeProgressStates(guestProgress, existingCloud);
       }
 
@@ -197,7 +281,7 @@ export const cloudProgressService = {
       if (!saveResult.success) {
         return {
           success: false,
-          progress: existingCloud || guestProgress,
+          progress: existingCloud || (isGenuine ? guestProgress : undefined),
           error: saveResult.error || 'Failed to upload progress to cloud',
         };
       }

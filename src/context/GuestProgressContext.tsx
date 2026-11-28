@@ -3,7 +3,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { DecisionOutcome, ScenarioCompletionSummary } from '../types/game';
 import { GuestProgress, INITIAL_GUEST_PROGRESS, ScenarioRecord } from '../types/progress';
 import { Achievement } from '../types/achievement';
-import { progressStorageService } from '../services/progressStorage';
+import { progressStorageService, isGenuineGuestProgress } from '../services/progressStorage';
 import { cloudProgressService } from '../services/cloudProgressService';
 import { achievementService } from '../services/achievementService';
 import { getModuleById } from '../data/gameData';
@@ -29,6 +29,7 @@ interface GuestProgressContextValue {
   isScenarioCompleted: (scenarioId: string) => boolean;
   getScenarioRecord: (scenarioId: string) => ScenarioRecord | undefined;
   syncWithCloud: () => Promise<{ success: boolean; error?: string }>;
+  clearLocalSession: () => Promise<void>;
 }
 
 const defaultFallbackProgress: GuestProgress = INITIAL_GUEST_PROGRESS('guest_init');
@@ -51,89 +52,161 @@ const GuestProgressContext = createContext<GuestProgressContextValue>({
   isScenarioCompleted: () => false,
   getScenarioRecord: () => undefined,
   syncWithCloud: async () => ({ success: false, error: 'Context not initialized' }),
+  clearLocalSession: async () => {},
 });
 
 export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user } = useAuth();
+  const { user, isLoading: isAuthLoading } = useAuth();
   const [progress, setProgress] = useState<GuestProgress>(defaultFallbackProgress);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
   const [lastSyncError, setLastSyncError] = useState<string | null>(null);
+
+  // Active monotonic session identifier for race condition protection
+  const activeSessionIdRef = useRef<number>(0);
+  const activeSessionKeyRef = useRef<string>('guest');
   const syncedUserIdRef = useRef<string | null>(null);
+  const progressRef = useRef<GuestProgress>(progress);
+  progressRef.current = progress;
 
+  const currentSessionKey = user?.id ? `auth:${user.id}` : 'guest';
+  activeSessionKeyRef.current = currentSessionKey;
+
+  /**
+   * Refreshes or loads progress strictly scoped to the active session.
+   * - Guest session: loads only genuine local guest progress.
+   * - Authenticated session: loads only that user's local cache and syncs with cloud.
+   * - Monotonic activeSessionIdRef rejects any stale in-flight results.
+   */
   const loadProgress = useCallback(async () => {
-    try {
-      setIsLoading(true);
-      const data = await progressStorageService.getGuestProgress();
-      setProgress(data);
-    } catch (error) {
-      console.error('[GuestProgressContext] Failed to load progress:', error);
-    } finally {
-      setIsLoading(false);
+    // Wait until authentication initialization completes
+    if (isAuthLoading) {
+      return;
     }
-  }, []);
 
-  useEffect(() => {
-    loadProgress();
-  }, [loadProgress]);
+    activeSessionIdRef.current += 1;
+    const thisSessionId = activeSessionIdRef.current;
+    const thisSessionKey = currentSessionKey;
+    const targetUserId = user?.id || null;
 
-  // Synchronize and migrate guest progress when an authenticated user signs in
-  useEffect(() => {
-    let isMounted = true;
-    if (user?.id && syncedUserIdRef.current !== user.id && !isLoading) {
-      syncedUserIdRef.current = user.id;
+    setIsLoading(true);
+
+    if (thisSessionKey === 'guest' || !targetUserId) {
+      // Guest mode active: load genuine guest progress
+      syncedUserIdRef.current = null;
+      setIsSyncing(false);
+      setSyncStatus('idle');
+      setLastSyncError(null);
+
+      try {
+        const guestData = await progressStorageService.getGuestProgress();
+        if (activeSessionIdRef.current !== thisSessionId) return;
+        setProgress(guestData);
+      } catch (error) {
+        console.error('[GuestProgressContext] Error loading guest session:', error);
+      } finally {
+        if (activeSessionIdRef.current === thisSessionId) {
+          setIsLoading(false);
+        }
+      }
+    } else {
+      // Authenticated user session active: strictly load this user's progress
+      let localUserCache: GuestProgress | null = null;
+      try {
+        localUserCache = await progressStorageService.getUserProgress(targetUserId);
+        if (activeSessionIdRef.current === thisSessionId) {
+          if (localUserCache) {
+            setProgress(localUserCache);
+          } else {
+            // Immediately ensure the view does not retain previous session's progress
+            setProgress(INITIAL_GUEST_PROGRESS(`cloud_${targetUserId.slice(0, 8)}`));
+          }
+        }
+      } catch {
+        /* ignore cache read error */
+      } finally {
+        if (activeSessionIdRef.current === thisSessionId) {
+          setIsLoading(false);
+        }
+      }
+
+      // Step 2: Synchronize with Supabase cloud in the background
       setIsSyncing(true);
       setSyncStatus('syncing');
 
-      cloudProgressService
-        .migrateGuestToCloud(user.id, progress)
-        .then((res) => {
-          if (!isMounted) return;
-          if (res.success && res.progress) {
-            setProgress(res.progress);
-            progressStorageService.saveGuestProgress(res.progress).catch(() => {});
-            setSyncStatus('synced');
-            setLastSyncError(null);
-          } else {
-            setSyncStatus('error');
-            setLastSyncError(res.error || 'Initial sync failed');
-          }
-        })
-        .catch((err) => {
-          if (!isMounted) return;
-          const msg = err instanceof Error ? err.message : 'Background sync failed';
-          console.warn('[GuestProgressContext] Background cloud sync error:', msg);
+      try {
+        const res = await cloudProgressService.loadOrSyncCloudProgress(targetUserId, localUserCache);
+        if (activeSessionIdRef.current !== thisSessionId) {
+          return; // Reject stale async response
+        }
+
+        if (res.success && res.progress) {
+          syncedUserIdRef.current = targetUserId;
+          setProgress(res.progress);
+          await progressStorageService.saveUserProgress(targetUserId, res.progress);
+          setSyncStatus('synced');
+          setLastSyncError(null);
+        } else {
           setSyncStatus('error');
-          setLastSyncError(msg);
-        })
-        .finally(() => {
-          if (isMounted) {
-            setIsSyncing(false);
-          }
-        });
-    } else if (!user?.id) {
-      syncedUserIdRef.current = null;
-      setSyncStatus('idle');
-      setLastSyncError(null);
+          setLastSyncError(res.error || 'Failed to sync with cloud');
+        }
+      } catch (err) {
+        if (activeSessionIdRef.current !== thisSessionId) return;
+        const msg = err instanceof Error ? err.message : 'Cloud sync error';
+        console.warn('[GuestProgressContext] Cloud sync exception:', msg);
+        setSyncStatus('error');
+        setLastSyncError(msg);
+      } finally {
+        if (activeSessionIdRef.current === thisSessionId) {
+          setIsSyncing(false);
+        }
+      }
     }
+  }, [currentSessionKey, isAuthLoading, user?.id]);
+
+  // Primary Session Lifecycle & Isolation Controller
+  useEffect(() => {
+    loadProgress();
 
     return () => {
-      isMounted = false;
+      // Invalidate any pending in-flight async operations on unmount
+      activeSessionIdRef.current += 1;
     };
-  }, [user?.id, isLoading, progress]);
+  }, [loadProgress]);
+
+  const clearLocalSession = useCallback(async () => {
+    activeSessionIdRef.current += 1;
+    syncedUserIdRef.current = null;
+    setIsSyncing(false);
+    setSyncStatus('idle');
+    setLastSyncError(null);
+    const clean = await progressStorageService.clearAuthenticatedLocalProgress();
+    setProgress(clean);
+  }, []);
 
   const syncWithCloud = useCallback(async (): Promise<{ success: boolean; error?: string }> => {
     if (!user?.id) {
       return { success: false, error: 'User is not authenticated' };
     }
+    const currentUserId = user.id;
+    const thisSessionId = activeSessionIdRef.current;
+
     try {
       setIsSyncing(true);
       setSyncStatus('syncing');
-      const res = await cloudProgressService.migrateGuestToCloud(user.id, progress);
+      const res = await cloudProgressService.loadOrSyncCloudProgress(
+        currentUserId,
+        progressRef.current
+      );
+
+      if (activeSessionIdRef.current !== thisSessionId) {
+        return { success: false, error: 'Session changed during sync' };
+      }
+
       if (res.success && res.progress) {
         setProgress(res.progress);
-        await progressStorageService.saveGuestProgress(res.progress);
+        await progressStorageService.saveUserProgress(currentUserId, res.progress);
         setSyncStatus('synced');
         setLastSyncError(null);
         return { success: true };
@@ -144,24 +217,32 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
         return { success: false, error: errorMsg };
       }
     } catch (err) {
+      if (activeSessionIdRef.current !== thisSessionId) {
+        return { success: false, error: 'Session changed' };
+      }
       const errorMsg = err instanceof Error ? err.message : 'Unknown sync error';
       console.warn('[GuestProgressContext] Manual sync error:', errorMsg);
       setSyncStatus('error');
       setLastSyncError(errorMsg);
       return { success: false, error: errorMsg };
     } finally {
-      setIsSyncing(false);
+      if (activeSessionIdRef.current === thisSessionId) {
+        setIsSyncing(false);
+      }
     }
-  }, [user?.id, progress]);
+  }, [user?.id]);
 
   const handleResetProgress = useCallback(async () => {
     try {
       setIsLoading(true);
-      const reset = await progressStorageService.resetGuestProgress();
-      setProgress(reset);
-
       if (user?.id) {
+        const reset = INITIAL_GUEST_PROGRESS(`cloud_${user.id.slice(0, 8)}`);
+        await progressStorageService.saveUserProgress(user.id, reset);
         await cloudProgressService.saveCloudProgress(user.id, reset);
+        setProgress(reset);
+      } else {
+        const reset = await progressStorageService.resetGuestProgress();
+        setProgress(reset);
       }
     } catch (error) {
       console.error('[GuestProgressContext] Error resetting progress:', error);
@@ -179,7 +260,7 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
           ...partial,
           updatedAt: new Date().toISOString(),
         };
-        await progressStorageService.saveGuestProgress(next);
+        await progressStorageService.saveProgressForSession(currentSessionKey, next);
         setProgress(next);
 
         if (user?.id) {
@@ -190,7 +271,7 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
         throw error;
       }
     },
-    [progress, user?.id]
+    [progress, currentSessionKey, user?.id]
   );
 
   const isScenarioCompleted = useCallback(
@@ -309,7 +390,7 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
         updatedAt: new Date().toISOString(),
       };
 
-      await progressStorageService.saveGuestProgress(nextProgress);
+      await progressStorageService.saveProgressForSession(currentSessionKey, nextProgress);
       setProgress(nextProgress);
 
       // Async cloud sync if authenticated
@@ -326,7 +407,7 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
         newlyUnlockedAchievements: newlyUnlocked,
       };
     },
-    [progress, user?.id]
+    [progress, currentSessionKey, user?.id]
   );
 
   return (
@@ -344,6 +425,7 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
         isScenarioCompleted,
         getScenarioRecord,
         syncWithCloud,
+        clearLocalSession,
       }}>
       {children}
     </GuestProgressContext.Provider>

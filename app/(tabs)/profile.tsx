@@ -87,6 +87,7 @@ export default function ProfileScreen() {
     lastSyncError,
     resetProgress,
     syncWithCloud,
+    clearLocalSession,
   } = useGuestProgress();
   const [syncingManual, setSyncingManual] = useState(false);
   const [isCertModalOpen, setIsCertModalOpen] = useState(false);
@@ -265,6 +266,7 @@ export default function ProfileScreen() {
             setSessionEligibility(null);
             setIsCertModalOpen(false);
             await signOut();
+            await clearLocalSession();
             Alert.alert('Signed Out', 'You are now operating in local Guest Mode.');
           } catch {
             Alert.alert('Error', 'Failed to sign out. Please try again.');
