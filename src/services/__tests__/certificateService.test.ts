@@ -1,3 +1,12 @@
+jest.mock('../../lib/supabase', () => ({
+  isSupabaseConfigured: true,
+  supabase: {
+    auth: {
+      getUser: jest.fn(),
+    },
+    from: jest.fn(),
+  },
+}));
 /**
  * Certificate Service Unit Tests
  * Milestone 4.4 Review Fixes
@@ -429,8 +438,6 @@ async function runTests() {
 
   console.log('\n--- ALL TEST SUITES PASSED CLEANLY (13/13 Assertions) ---');
 }
-
-runTests().catch((err) => {
-  console.error('Test failed with error:', err);
-  process.exit(1);
+test('certificate service validation and eligibility', async () => {
+  await runTests();
 });
