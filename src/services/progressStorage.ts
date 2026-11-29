@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-import { GuestProgress, INITIAL_GUEST_PROGRESS, ScenarioRecord } from '../types/progress';
-import { DecisionOutcome } from '../types/game';
+import { INITIAL_GUEST_PROGRESS, type GuestProgress, type ScenarioRecord } from '../types/progress';
+import type { DecisionOutcome } from '../types/game';
 
 export const STORAGE_KEYS = {
   GUEST_ID: '@jalrakshak_guest_id',
@@ -316,24 +316,19 @@ export const progressStorageService = {
   },
 
   /**
-   * Completely clears and isolates local progress for a fresh guest session,
-   * generating a brand new guest ID and resetting all gameplay statistics.
-   * Invoked upon authenticated user sign-out or account switching.
+   * Safely restores and loads the existing local guest progress upon authenticated
+   * user sign-out, strictly preserving the existing guest ID and all previously earned guest progress.
+   * Does NOT generate a new guest ID. Does NOT overwrite saved guest progress.
+   */
+  async restoreGuestProgressAfterSignOut(): Promise<GuestProgress> {
+    return this.getGuestProgress();
+  },
+
+  /**
+   * @deprecated Use restoreGuestProgressAfterSignOut instead.
    */
   async clearAuthenticatedLocalProgress(): Promise<GuestProgress> {
-    const newGuestId = generateGuestId();
-    try {
-      await AsyncStorage.setItem(STORAGE_KEYS.GUEST_ID, newGuestId);
-    } catch (err) {
-      console.warn('[ProgressStorage] Failed to store new guest ID:', err);
-    }
-    const cleanState = INITIAL_GUEST_PROGRESS(newGuestId);
-    try {
-      await AsyncStorage.setItem(STORAGE_KEYS.GUEST_PROGRESS, JSON.stringify(cleanState));
-    } catch (err) {
-      console.warn('[ProgressStorage] Failed to store clean guest progress:', err);
-    }
-    return cleanState;
+    return this.restoreGuestProgressAfterSignOut();
   },
 };
 

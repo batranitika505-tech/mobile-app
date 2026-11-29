@@ -3,7 +3,7 @@
  * Milestone 2B: JalRakshak
  */
 
-import { DecisionOutcome } from './game';
+import type { DecisionOutcome } from './game';
 
 export interface ScenarioRecord {
   scenarioId: string;

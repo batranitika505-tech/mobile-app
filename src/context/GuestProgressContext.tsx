@@ -30,6 +30,7 @@ interface GuestProgressContextValue {
   getScenarioRecord: (scenarioId: string) => ScenarioRecord | undefined;
   syncWithCloud: () => Promise<{ success: boolean; error?: string }>;
   clearLocalSession: () => Promise<void>;
+  restoreGuestSession: () => Promise<void>;
 }
 
 const defaultFallbackProgress: GuestProgress = INITIAL_GUEST_PROGRESS('guest_init');
@@ -53,6 +54,7 @@ const GuestProgressContext = createContext<GuestProgressContextValue>({
   getScenarioRecord: () => undefined,
   syncWithCloud: async () => ({ success: false, error: 'Context not initialized' }),
   clearLocalSession: async () => {},
+  restoreGuestSession: async () => {},
 });
 
 export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -181,8 +183,8 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
     setIsSyncing(false);
     setSyncStatus('idle');
     setLastSyncError(null);
-    const clean = await progressStorageService.clearAuthenticatedLocalProgress();
-    setProgress(clean);
+    const restoredGuest = await progressStorageService.restoreGuestProgressAfterSignOut();
+    setProgress(restoredGuest);
   }, []);
 
   const syncWithCloud = useCallback(async (): Promise<{ success: boolean; error?: string }> => {
@@ -264,7 +266,21 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
         setProgress(next);
 
         if (user?.id) {
-          cloudProgressService.saveCloudProgress(user.id, next).catch(() => {});
+          cloudProgressService
+            .saveCloudProgress(user.id, next)
+            .then((res) => {
+              if (!res.success) {
+                setSyncStatus('error');
+                setLastSyncError(res.error || 'Failed to sync progress with cloud');
+              } else {
+                setSyncStatus('synced');
+                setLastSyncError(null);
+              }
+            })
+            .catch((err) => {
+              setSyncStatus('error');
+              setLastSyncError(err instanceof Error ? err.message : 'Cloud save failed');
+            });
         }
       } catch (error) {
         console.error('[GuestProgressContext] Error updating progress:', error);
@@ -395,9 +411,22 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
 
       // Async cloud sync if authenticated
       if (user?.id) {
-        cloudProgressService.saveCloudProgress(user.id, nextProgress).catch((err) => {
-          console.warn('[GuestProgressContext] Background cloud save error:', err);
-        });
+        cloudProgressService
+          .saveCloudProgress(user.id, nextProgress)
+          .then((res) => {
+            if (!res.success) {
+              setSyncStatus('error');
+              setLastSyncError(res.error || 'Failed to sync progress with cloud');
+            } else {
+              setSyncStatus('synced');
+              setLastSyncError(null);
+            }
+          })
+          .catch((err) => {
+            console.warn('[GuestProgressContext] Background cloud save error:', err);
+            setSyncStatus('error');
+            setLastSyncError(err instanceof Error ? err.message : 'Background cloud save error');
+          });
       }
 
       return {
@@ -426,6 +455,7 @@ export const GuestProgressProvider: React.FC<{ children: React.ReactNode }> = ({
         getScenarioRecord,
         syncWithCloud,
         clearLocalSession,
+        restoreGuestSession: clearLocalSession,
       }}>
       {children}
     </GuestProgressContext.Provider>

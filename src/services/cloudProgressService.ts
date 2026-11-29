@@ -1,11 +1,17 @@
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
-import { GuestProgress, INITIAL_GUEST_PROGRESS, ScenarioRecord } from '../types/progress';
-import { DatabaseGameProgress } from '../types/database';
+import { INITIAL_GUEST_PROGRESS, type GuestProgress, type ScenarioRecord } from '../types/progress';
+import type { DatabaseGameProgress } from '../types/database';
 import { isGenuineGuestProgress } from './progressStorage';
 
 export interface CloudSyncResult {
   success: boolean;
   progress?: GuestProgress;
+  error?: string;
+}
+
+export interface FetchCloudProgressResult {
+  success: boolean;
+  data: GuestProgress | null;
   error?: string;
 }
 
@@ -99,10 +105,15 @@ export function mergeProgressStates(
 export const cloudProgressService = {
   /**
    * Fetches saved progress for an authenticated user from Supabase.
+   * Returns a structured result distinguishing query failures from genuinely missing rows.
    */
-  async fetchCloudProgress(userId: string): Promise<GuestProgress | null> {
+  async fetchCloudProgress(userId: string): Promise<FetchCloudProgressResult> {
     if (!isSupabaseConfigured || !supabase) {
-      return null;
+      return {
+        success: false,
+        data: null,
+        error: 'Supabase client is not configured',
+      };
     }
 
     try {
@@ -114,17 +125,32 @@ export const cloudProgressService = {
 
       if (error) {
         console.warn('[CloudProgressService] Error fetching cloud progress:', error.message);
-        return null;
+        return {
+          success: false,
+          data: null,
+          error: error.message || 'Failed to query cloud progress',
+        };
       }
 
       if (!data) {
-        return null;
+        return {
+          success: true,
+          data: null,
+        };
       }
 
-      return mapDatabaseToGuestProgress(data as unknown as DatabaseGameProgress, userId);
+      return {
+        success: true,
+        data: mapDatabaseToGuestProgress(data as unknown as DatabaseGameProgress, userId),
+      };
     } catch (err) {
-      console.warn('[CloudProgressService] Unexpected error in fetchCloudProgress:', err);
-      return null;
+      const message = err instanceof Error ? err.message : 'Unexpected network error';
+      console.warn('[CloudProgressService] Unexpected error in fetchCloudProgress:', message);
+      return {
+        success: false,
+        data: null,
+        error: message,
+      };
     }
   },
 
@@ -186,31 +212,56 @@ export const cloudProgressService = {
     }
 
     try {
-      const existingCloud = await this.fetchCloudProgress(userId);
+      const fetchResult = await this.fetchCloudProgress(userId);
 
-      let finalProgress: GuestProgress;
+      // Distinguish query errors and propagate as failure
+      if (!fetchResult.success) {
+        return {
+          success: false,
+          progress: localCache || undefined,
+          error: fetchResult.error || 'Failed to fetch cloud progress',
+        };
+      }
+
+      const existingCloud = fetchResult.data;
 
       if (existingCloud) {
-        // Authoritative cloud progress exists
-        finalProgress = existingCloud;
-      } else if (localCache && localCache.guestId === `cloud_${userId.slice(0, 8)}`) {
+        // Authoritative cloud progress exists and was successfully retrieved
+        return {
+          success: true,
+          progress: existingCloud,
+        };
+      }
+
+      // No cloud record exists: initialize from local user cache or clean baseline
+      let progressToInit: GuestProgress;
+
+      if (localCache && localCache.guestId === `cloud_${userId.slice(0, 8)}`) {
         // User has local cache belonging strictly to this user
-        finalProgress = localCache;
-        await this.saveCloudProgress(userId, finalProgress);
+        progressToInit = localCache;
       } else {
         // Brand new user: initialize clean authenticated baseline
         const now = new Date().toISOString();
-        finalProgress = {
+        progressToInit = {
           ...INITIAL_GUEST_PROGRESS(`cloud_${userId.slice(0, 8)}`),
           createdAt: now,
           updatedAt: now,
         };
-        await this.saveCloudProgress(userId, finalProgress);
+      }
+
+      // Check and propagate the result of saveCloudProgress
+      const saveResult = await this.saveCloudProgress(userId, progressToInit);
+      if (!saveResult.success) {
+        return {
+          success: false,
+          progress: localCache || undefined,
+          error: saveResult.error || 'Failed to initialize cloud progress record',
+        };
       }
 
       return {
         success: true,
-        progress: finalProgress,
+        progress: progressToInit,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown sync error';
@@ -242,7 +293,15 @@ export const cloudProgressService = {
 
     try {
       // 1. Check existing cloud progress
-      const existingCloud = await this.fetchCloudProgress(userId);
+      const fetchResult = await this.fetchCloudProgress(userId);
+      if (!fetchResult.success) {
+        return {
+          success: false,
+          progress: isGenuineGuestProgress(guestProgress) ? guestProgress : undefined,
+          error: fetchResult.error || 'Failed to check cloud progress before migration',
+        };
+      }
+      const existingCloud = fetchResult.data;
 
       // SECURITY GUARD:
       // Verify that candidate progress genuinely originated from an unauthenticated guest session.
