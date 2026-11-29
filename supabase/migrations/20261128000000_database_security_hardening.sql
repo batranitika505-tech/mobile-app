@@ -179,3 +179,36 @@ alter table public.game_progress
 alter table public.game_progress
   drop constraint if exists chk_game_progress_achievements_count,
   add constraint chk_game_progress_achievements_count check (cardinality(achievements) <= 10);
+
+-- ------------------------------------------------------------------------------
+-- 5. EXPLICIT TABLE PERMISSION HARDENING
+-- ------------------------------------------------------------------------------
+-- Supabase default privileges can grant broad table permissions to API roles.
+-- Remove those defaults from these private tables, then restore only the
+-- operations explicitly required by the application.
+--
+-- Preserve trusted service_role access and table-owner privileges.
+
+revoke all privileges on table public.game_progress
+  from public, anon, authenticated;
+
+revoke all privileges on table public.profiles
+  from public, anon, authenticated;
+
+-- Authenticated users need their own progress operations.
+-- RLS policies continue to restrict rows to auth.uid() = user_id.
+grant select, insert, update
+  on table public.game_progress to authenticated;
+
+-- Authenticated users can read their own profile and update only editable fields.
+-- Profile creation remains handled by the signup trigger.
+grant select on table public.profiles to authenticated;
+
+grant update (full_name, display_name, avatar_url, updated_at)
+  on table public.profiles to authenticated;
+
+-- Preserve full table access for trusted backend operations.
+-- The service_role key must never be exposed in the mobile app.
+grant all privileges
+  on table public.game_progress, public.profiles
+  to service_role;
